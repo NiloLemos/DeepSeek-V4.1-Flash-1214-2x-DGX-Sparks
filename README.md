@@ -115,6 +115,8 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 | `POOL_TOKENS` | `1572864` | **Total shared FP8 MLA KV pool (1.5M tokens**, `1,790 B/token`, `2.62 GiB/rank`, `KV_SPLIT=0`) |
 | `PARALLEL` | `4` | Concurrent streams sharing the 1.5M KV pool |
 | `SESSIONS`, `SESSION_SLOTS` | `1`, `1` | Prefix KV caching across all `PARALLEL` live slots (`TF_DSV41_SESSION_SLOTS=1`, `256 MiB` RAM + `64 GiB` NVMe `/sessions`) |
+| `SESSION_MARKS` | `0` | `1`: up to two extra prompt-cache snapshots per prompt, at the system block and at a rewind point before the last message (patch `0090`), so a new session or a changed last question resumes there instead of prefilling again; ~8 MB host RAM per snapshot per rank |
+| `PREFILL_PIECES` | `0` | `1`: long prompts prefill in pieces between decode rounds instead of whole at admission, so short requests keep their TTFT during a long prefill; image prompts included, keyed by image content (patches `0091`, `0092`). Needs `OWN_PREFILL=1` (default) |
 | `VISION`, `VISION_ON_WORKER`, `VISION_MAX_IMAGES` | `1`, `0`, `50` | GPU vision/video sidecar (`dsv41-vision`, up to 50 images/video frames, 40K visual tokens; set `VISION_ON_WORKER=1` to run on the worker over CX7 and balance head/worker RAM) |
 | `KV_SPLIT` | `0` | Replicated compressed MLA KV (`0` eliminates 8 KV exchanges/round) |
 | `DRAFTS` | `1` | DSpark speculative decoding (`DSPARK_WIDTH=5`, `DSPARK_NARROW=3`, `DS_COMPACT=1`, `MARKOV_FP8=1`) |
