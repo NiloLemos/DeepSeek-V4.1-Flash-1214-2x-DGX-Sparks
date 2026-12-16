@@ -554,7 +554,7 @@ index 00000000..b9a13586
 +    for (r2.saved.items) |c| try t.expect(c <= img_at);
 +}
 diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
-index e09694a8..7390e86c 100644
+index a03427ee..5d6c1a96 100644
 --- a/zig/src/families/deepseek_v41/target.zig
 +++ b/zig/src/families/deepseek_v41/target.zig
 @@ -11,6 +11,7 @@ const samp = @import("sampling_gpu.zig");
@@ -575,10 +575,10 @@ index e09694a8..7390e86c 100644
 +    session_marks: bool = false,
 +    /// marks saved (the extra snapshots), for the log line
 +    marks_saved: u64 = 0,
+     /// Per-slot active vision buffers across `begin`/`piece`/`finish` (TF_DSV41_PREFILL_PIECES=1; 0077).
+     slot_vision: [16]?SlotVision = @splat(null),
  
-     /// A request's admission (kv/sched.zig Admission + the round's spills, with its first admission).
-     pub const Planned = struct { need: u32, hit: ?@import("kv").sessions.store.Hit, spills: []const u32 = &.{}, miss: @import("kv").sessions.store.Miss = .{} };
-@@ -81,7 +88,7 @@ pub const GpuTarget = struct {
+@@ -89,7 +96,7 @@ pub const GpuTarget = struct {
          return .{ .ptr = t, .vtable = &vtable };
      }
  
@@ -587,7 +587,7 @@ index e09694a8..7390e86c 100644
  
      fn setImages(p: *anyopaque, slot: u32, images: []const lanes.stream.Image) anyerror!void {
          const t = self_(p);
-@@ -101,6 +108,23 @@ pub const GpuTarget = struct {
+@@ -109,6 +116,23 @@ pub const GpuTarget = struct {
          t.slot_keys[slot] = key;
      }
  
@@ -611,7 +611,7 @@ index e09694a8..7390e86c 100644
      fn takeKey(t: *GpuTarget, slot: u32) []const u32 {
          if (slot >= t.slot_keys.len) return &.{};
          defer t.slot_keys[slot] = &.{};
-@@ -206,6 +230,7 @@ pub const GpuTarget = struct {
+@@ -224,6 +248,7 @@ pub const GpuTarget = struct {
          errdefer if (t.sessions != null) t.abandon(slot);
          const imgs = t.takeImages(slot);
          const prompt_key = t.takeKey(slot);
@@ -619,7 +619,7 @@ index e09694a8..7390e86c 100644
          var vid_ids_owned: ?[]u32 = null;
          defer if (vid_ids_owned) |b| t.f.gpa.free(b);
          var vrows: ?@import("vision_cuda.zig").Rows = null;
-@@ -257,14 +282,30 @@ pub const GpuTarget = struct {
+@@ -275,14 +300,30 @@ pub const GpuTarget = struct {
                  const s_at = ced.savePoint(text_end + 1, at) orelse break :blk null;
                  break :blk if (s_at <= at + sp.prefill) s_at else null;
              } else ced.savePoint(eff_ids.len, at);
