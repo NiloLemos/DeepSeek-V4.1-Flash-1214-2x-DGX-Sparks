@@ -1,0 +1,121 @@
+Subject: [PATCH] dsv41: update the admission and history host fixtures for image spans
+
+Exercise direct admission on an existing 128-row prefix. A picture that
+continues past that prefix must miss. A picture ending at row 128 may
+reuse it. The session history allocation-failure test needs one empty
+per-slot key list, matching Sessions.init.
+
+This patch changes only two Zig test files.
+---
+diff --git a/zig/src/families/deepseek_v41/request_admission_test.zig b/zig/src/families/deepseek_v41/request_admission_test.zig
+--- a/zig/src/families/deepseek_v41/request_admission_test.zig
++++ b/zig/src/families/deepseek_v41/request_admission_test.zig
+@@ -32,11 +32,11 @@
+     damage: bool = false,
+     fail: ?anyerror = null,
+
+-    pub fn find(h: *Host, prompt: []const u32) !?sessions.store.Hit {
++    pub fn find(h: *Host, prompt: []const u32, spans: []const [2]u64) !?sessions.store.Hit {
+         const ids = try h.gpa.alloc(i32, prompt.len);
+         defer h.gpa.free(ids);
+         for (prompt, ids) |id, *out| out.* = @intCast(id);
+-        return h.store.find(41, ids);
++        return kv.vision_pieces.findOutside(h.store, 41, ids, spans);
+     }
+     pub fn poolPlan(h: *Host, n: u64, max_new: u64, hit: ?sessions.store.Hit, held: []const u32, extra: u32, spills: *std.ArrayList(u32)) !kv.sess.Plan {
+         return kv.sess.admit(h.store, hit, n, max_new, h.kx.slot.capacity, held, extra, spills);
+@@ -88,12 +88,12 @@
+     @memset(prompt, 9);
+     var h: Host = .{ .gpa = a, .store = &store, .kx = .{ .slot = active } };
+     try t.expect(pool.available() > 0 and @as(u64, pool.available()) * pool.page < prompt.len);
+-    _ = try admission.resumeRequest(&h, prompt, 256);
++    _ = try admission.resumeRequest(&h, prompt, &.{}, 256);
+     try t.expect(h.spills > 0 and bound.released);
+     try t.expect(active.quota.? >= (prompt.len + 256 + kv.sess.slack + 511) / 512);
+     // A concurrent request cannot consume the active request's unmapped reservation.
+     var h2: Host = .{ .gpa = a, .store = &store, .kx = .{ .slot = next } };
+-    _ = try admission.resumeRequest(&h2, prompt, 256);
++    _ = try admission.resumeRequest(&h2, prompt, &.{}, 256);
+     try active.ensure(65536);
+     try next.ensure(65536);
+     try active.ensure(prompt.len + 256);
+@@ -121,12 +121,12 @@
+     const next = try pool.newSlot(512);
+     var h: Host = .{ .gpa = a, .store = &store, .kx = .{ .slot = active } };
+     const prompt: [300]u32 = @splat(4);
+-    _ = try admission.resumeRequest(&h, &prompt, 64);
++    _ = try admission.resumeRequest(&h, &prompt, &.{}, 64);
+     try active.ensure(128);
+     const free = pool.freePages();
+     const available = pool.available();
+     var h2: Host = .{ .gpa = a, .store = &store, .kx = .{ .slot = next } };
+-    try t.expectError(error.LaneMemory, admission.resumeRequest(&h2, &prompt, 64));
++    try t.expectError(error.LaneMemory, admission.resumeRequest(&h2, &prompt, &.{}, 64));
+     try t.expectEqual(@as(usize, 0), h2.sent);
+     try t.expectEqual(free, pool.freePages());
+     try t.expectEqual(available, pool.available());
+@@ -136,10 +136,34 @@
+     try t.expectError(error.PoolExhausted, next.ensure(512));
+     try t.expectEqual(@as(u32, 8), active.len);
+     _ = try active.releaseAll();
+-    _ = try admission.resumeRequest(&h2, &prompt, 64);
++    _ = try admission.resumeRequest(&h2, &prompt, &.{}, 64);
+     try next.ensure(prompt.len + 64);
+     _ = try next.releaseAll();
+     try t.expectEqual(pool.npages, pool.available());
++}
++
++test "pool growth: admission refuses a cached prefix inside an image but accepts the exact image end" {
++    const a = t.allocator;
++    var pool = try sessions.Pool.init(a, .{ .families = &fams, .page = 16 }, 1024, 1, 0);
++    defer pool.deinit();
++    var host = try sessions.HostPool.init(a, &pool);
++    defer host.deinit();
++    var store = try sessions.Store.init(a, t.io, &pool, host.store(), null, .{});
++    defer store.deinit();
++    const idle = try pool.newSlot(512);
++    const active = try pool.newSlot(512);
++    const ids: [128]i32 = @splat(7);
++    var bound: Bound = .{};
++    _ = try save(&store, idle, &ids, &bound);
++    const prompt: [300]u32 = @splat(7);
++    var h: Host = .{ .gpa = a, .store = &store, .kx = .{ .slot = active } };
++    const inside = try admission.resumeRequest(&h, &prompt, &.{.{ 64, 192 }}, 64);
++    try t.expectEqual(@as(u64, 0), inside.at);
++    try t.expectEqual(@as(usize, 0), h.spills);
++    _ = try active.releaseAll();
++    const edge = try admission.resumeRequest(&h, &prompt, &.{.{ 64, 128 }}, 64);
++    try t.expectEqual(@as(u64, 128), edge.at);
++    _ = try active.releaseAll();
+ }
+
+ test "pool growth: a damaged RAM hit re-prices its lost shared credit, device and transport errors propagate" {
+@@ -157,13 +181,13 @@
+     _ = try save(&store, idle, &ids, &bound);
+     const prompt: [300]u32 = @splat(7);
+     var h: Host = .{ .gpa = a, .store = &store, .kx = .{ .slot = active }, .damage = true };
+-    const r = try admission.resumeRequest(&h, &prompt, 64);
++    const r = try admission.resumeRequest(&h, &prompt, &.{}, 64);
+     try t.expect(r.damaged and r.at == 0 and h.sent == 2);
+     try active.ensure(prompt.len + 64);
+     _ = try active.releaseAll();
+     for ([_]anyerror{ error.CudaFailed, error.PeerFailed }) |err| {
+         h.fail = err;
+-        try t.expectError(err, admission.resumeRequest(&h, &prompt, 64));
++        try t.expectError(err, admission.resumeRequest(&h, &prompt, &.{}, 64));
+         try t.expectEqual(@as(u32, 0), active.len);
+     }
+ }
+diff --git a/zig/src/families/deepseek_v41/review_session_test.zig b/zig/src/families/deepseek_v41/review_session_test.zig
+--- a/zig/src/families/deepseek_v41/review_session_test.zig
++++ b/zig/src/families/deepseek_v41/review_session_test.zig
+@@ -53,6 +53,9 @@
+     var histories = [_]std.ArrayList(i32){.empty};
+     s.gpa = a;
+     s.hist = &histories;
++    var keys = [_]std.ArrayList(u32){.empty};
++    s.keys = &keys;
++    defer keys[0].deinit(a);
+     defer histories[0].deinit(a);
+     var ids: [128]u32 = @splat(7);
+     s.commitAt(0, &ids) catch |e| {
