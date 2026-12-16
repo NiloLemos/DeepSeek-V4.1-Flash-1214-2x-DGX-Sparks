@@ -39,16 +39,16 @@ the planner ends a piece at a mark and passes a piece's marks in order.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- zig/src/families/deepseek_v41/draft/lanes.zig |   1 +
- zig/src/families/deepseek_v41/kv/sched.zig    |  28 +-
- .../deepseek_v41/kv/vision_pieces.zig         | 157 +++++++-
- .../deepseek_v41/kv/vision_pieces_test.zig    | 356 +++++++++++++++++-
- .../families/deepseek_v41/phases_timed.zig    |   6 +-
- .../deepseek_v41/request_admission.zig        |   5 +-
- zig/src/families/deepseek_v41/sched_host.zig  |   4 +-
- .../families/deepseek_v41/sessions_gpu.zig    |   9 +-
- zig/src/families/deepseek_v41/target.zig      | 125 +++++-
- 9 files changed, 645 insertions(+), 46 deletions(-)
+ zig/src/families/deepseek_v41/draft/lanes.zig      |    1
+ zig/src/families/deepseek_v41/kv/sched.zig         |   57 +++
+ zig/src/families/deepseek_v41/kv/vision_pieces.zig |  157 ++++++++-
+ .../deepseek_v41/kv/vision_pieces_test.zig         |  359 +++++++++++++++++++-
+ zig/src/families/deepseek_v41/phases_timed.zig     |    6
+ .../families/deepseek_v41/request_admission.zig    |    5
+ zig/src/families/deepseek_v41/sched_host.zig       |    4
+ zig/src/families/deepseek_v41/sessions_gpu.zig     |    9 -
+ zig/src/families/deepseek_v41/target.zig           |  125 ++++++-
+ 9 files changed, 677 insertions(+), 46 deletions(-)
 
 diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
 index 0b80635b..83b4aba4 100644
@@ -63,10 +63,10 @@ index 0b80635b..83b4aba4 100644
          try x.streams.put(x.gpa, s, st);
          x.by_slot[slot] = st;
 diff --git a/zig/src/families/deepseek_v41/kv/sched.zig b/zig/src/families/deepseek_v41/kv/sched.zig
-index bfb6f562..6a736514 100644
+index a184ce1e..97b08d07 100644
 --- a/zig/src/families/deepseek_v41/kv/sched.zig
 +++ b/zig/src/families/deepseek_v41/kv/sched.zig
-@@ -274,8 +274,25 @@ pub const Seq = struct {
+@@ -276,8 +276,25 @@ pub const Seq = struct {
      price: ?Price = null,
      /// its NVMe entry failed to restore: this round's plan stands, its pieces do not run, it starts over after it
      damaged: bool = false,
@@ -92,7 +92,7 @@ index bfb6f562..6a736514 100644
  /// Rows [start, end) of `key`'s prompt; `save`: snapshot after; `run`: false for a damaged entry's planned piece.
  pub const Piece = struct { key: usize, start: u64, end: u64, save: bool, run: bool = true };
  
-@@ -448,6 +465,14 @@ pub const Planner = struct {
+@@ -450,6 +467,14 @@ pub const Planner = struct {
          return null;
      }
  
@@ -107,16 +107,52 @@ index bfb6f562..6a736514 100644
      /// The admitted request's entry failed to restore: the plan stands, its pieces do not run, then it prefills from 0.
      pub fn damaged(p: *Planner, key: usize) void {
          if (p.find(key)) |x| x.damaged = true;
-@@ -474,8 +499,7 @@ pub const Planner = struct {
-         for (waiting.items) |x| {
-             const left = x.n - 1 - x.done;
-             if (budget == 0 or (left > p.s.short and !allow)) continue;
+@@ -479,8 +504,7 @@ pub const Planner = struct {
+             if (budget == 0) break;
+             if (decoding and p.fair.rounds == 0) continue;
+             if (left > p.s.short and !allow) continue;
 -            const target = if (x.save_at) |s| (if (x.done < s) s else x.n - 1) else x.n - 1;
 -            const end = pieceEnd(x.done, target, budget, grid);
 +            const end = pieceEnd(x.done, x.target(), budget, grid);
              const save = x.save_at != null and end == x.save_at.?;
              try out.append(p.gpa, .{ .key = x.key, .start = x.done, .end = end, .save = save, .run = !x.damaged });
              // a piece is at least one grid step and may overrun the budget: saturating to 0 ends the round
+@@ -561,6 +585,35 @@
+     try std.testing.expectEqualSlices(u64, &.{ 2048, 1024, 512 }, (Adapt{}).steps(2048, &buf));
+ }
+
++test "session marks respect the decode budget and wait for a decode round" {
++    var p = Planner.init(std.testing.allocator, .{ .rows = 2048, .decode_rows = 512 });
++    defer p.deinit();
++    try p.seqs.append(p.gpa, .{ .key = 1, .n = 65, .submitted = 1, .done = 64, .save_at = null, .decoding = true });
++    try p.seqs.append(p.gpa, .{ .key = 2, .n = 4097, .submitted = 2, .done = 0, .save_at = null });
++    p.setCuts(2, &.{768});
++
++    var out: std.ArrayList(Piece) = .empty;
++    defer out.deinit(p.gpa);
++    var finals: std.ArrayList(usize) = .empty;
++    defer finals.deinit(p.gpa);
++    try p.plan(null, &out, &finals);
++    try std.testing.expectEqualSlices(Piece, &.{.{ .key = 2, .start = 0, .end = 512, .save = false }}, out.items);
++
++    // A short prompt normally bypasses a long prompt's time debt, but must still yield one decode round.
++    p.after(0.25, 0);
++    try p.seqs.append(p.gpa, .{ .key = 3, .n = 65, .submitted = 3, .done = 0, .save_at = null });
++    try p.plan(null, &out, &finals);
++    try std.testing.expectEqual(@as(usize, 0), out.items.len);
++
++    p.after(0, 0.25);
++    try p.plan(null, &out, &finals);
++    try std.testing.expectEqualSlices(Piece, &.{
++        .{ .key = 3, .start = 0, .end = 64, .save = false },
++        .{ .key = 2, .start = 512, .end = 768, .save = false },
++    }, out.items);
++    try std.testing.expectEqualSlices(usize, &.{3}, finals.items);
++}
++
+ test "a round whose last piece rounds up past the budget left ends the round (batch.py: budget <= 0)" {
+     // a piece rounding up past the budget left ends the round (an unsigned budget once overflowed here)
+     var p = Planner.init(std.testing.allocator, .{});
 diff --git a/zig/src/families/deepseek_v41/kv/vision_pieces.zig b/zig/src/families/deepseek_v41/kv/vision_pieces.zig
 index a2840d4b..b38e01ce 100644
 --- a/zig/src/families/deepseek_v41/kv/vision_pieces.zig
@@ -325,7 +361,7 @@ index a2840d4b..b38e01ce 100644
      pub fn reads(p: *const Plan, start: u64, end: u64) bool {
          const m = p.model orelse return false;
 diff --git a/zig/src/families/deepseek_v41/kv/vision_pieces_test.zig b/zig/src/families/deepseek_v41/kv/vision_pieces_test.zig
-index 8f218f73..24cb2c9e 100644
+index 8f218f73..37edc997 100644
 --- a/zig/src/families/deepseek_v41/kv/vision_pieces_test.zig
 +++ b/zig/src/families/deepseek_v41/kv/vision_pieces_test.zig
 @@ -5,6 +5,7 @@ const sessions = @import("sessions");
@@ -434,7 +470,7 @@ index 8f218f73..24cb2c9e 100644
          var hist: std.ArrayList(i32) = .empty;
          // a resume puts the entry's words (the probe's) in the history, as Sessions.resumeHit
          for (plan.probe(ids)[0..@intCast(cached)]) |x| try hist.append(w.a, @intCast(x));
-@@ -173,15 +204,318 @@ const World = struct {
+@@ -173,15 +204,321 @@ const World = struct {
          var read = false;
          for (pieces.items) |q| {
              read = read or plan.reads(q.start, q.end);
@@ -732,7 +768,10 @@ index 8f218f73..24cb2c9e 100644
 +    try p.plan(null, &out, &finals);
 +    try t.expectEqual(sched.Piece{ .key = 1, .start = 4608, .end = 5120, .save = false }, out.items[0]);
 +    try p.plan(null, &out, &finals);
-+    try t.expectEqual(sched.Piece{ .key = 1, .start = 5120, .end = 6144, .save = true }, out.items[0]);
++    // Slot 2 is decoding. The 512-row budget splits the remaining 1024 rows before the save.
++    try t.expectEqual(sched.Piece{ .key = 1, .start = 5120, .end = 5632, .save = false }, out.items[0]);
++    try p.plan(null, &out, &finals);
++    try t.expectEqual(sched.Piece{ .key = 1, .start = 5632, .end = 6144, .save = true }, out.items[0]);
 +}
 +
 +test "vision pieces: marks: a piece passes its marks in order, its own end once" {
